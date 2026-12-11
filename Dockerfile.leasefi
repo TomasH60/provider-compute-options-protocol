@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1
+FROM golang:1.26.2-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+ARG LEASEFI_VERSION=0.16.2-leasefi.2
+RUN mkdir -p /build/lib \
+    && CGO_ENABLED=1 go build -trimpath \
+      -ldflags "-X github.com/akash-network/provider/version.Version=${LEASEFI_VERSION}" \
+      -o /build/provider-services ./cmd/provider-services \
+    && wasmvm="$(go list -m -f '{{.Dir}}' github.com/CosmWasm/wasmvm/v3)" \
+    && case "$(go env GOARCH)" in \
+         amd64) library=libwasmvm.x86_64.so ;; \
+         arm64) library=libwasmvm.aarch64.so ;; \
+         *) exit 1 ;; \
+       esac \
+    && cp "$wasmvm/internal/api/$library" /build/lib/
+
+FROM ghcr.io/akash-network/provider:0.16.2
+COPY --from=build /build/provider-services /usr/bin/provider-services
+COPY --from=build /build/lib/ /usr/lib/

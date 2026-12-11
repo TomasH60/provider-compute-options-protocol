@@ -22,6 +22,7 @@ import (
 
 	clustertypes "github.com/akash-network/provider/cluster/types/v1beta3"
 	"github.com/akash-network/provider/event"
+	"github.com/akash-network/provider/leasefi"
 	"github.com/akash-network/provider/session"
 )
 
@@ -448,6 +449,15 @@ func (m *manager) validateRequest(req manifestRequest) error {
 	groupNames := make([]string, 0)
 
 	for _, lease := range m.localLeases {
+		if leasefi.Enabled() {
+			window, err := leasefi.Lookup(req.ctx, "manifest", m.daddr.Owner, m.daddr.DSeq, lease.LeaseID.GSeq, m.session.Provider().GetOwner(), version)
+			if err != nil {
+				return fmt.Errorf("%w: deployment binding check failed: %w", errManifestRejected, err)
+			}
+			if err := leasefi.RememberEnd(lease.LeaseID, window.End); err != nil {
+				return fmt.Errorf("%w: could not persist LeaseFi deadline: %w", errManifestRejected, err)
+			}
+		}
 		groupNames = append(groupNames, lease.Group.GroupSpec.Name)
 	}
 

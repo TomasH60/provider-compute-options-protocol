@@ -24,6 +24,7 @@ import (
 	ctypes "github.com/akash-network/provider/cluster/types/v1beta3"
 	clusterutil "github.com/akash-network/provider/cluster/util"
 	"github.com/akash-network/provider/event"
+	"github.com/akash-network/provider/leasefi"
 	"github.com/akash-network/provider/manifest"
 	"github.com/akash-network/provider/session"
 	"github.com/akash-network/provider/tools/fromctx"
@@ -149,7 +150,12 @@ func (dm *deploymentManager) run(ctx context.Context) {
 	defer dm.lc.ShutdownCompleted()
 	var shutdownErr error
 
-	runch := dm.startDeploy(ctx)
+	var runch <-chan error
+	if end := dm.leaseSlotEnd(); !end.IsZero() && !time.Now().Before(end) {
+		runch = dm.startTeardown()
+	} else {
+		runch = dm.startDeploy(ctx)
+	}
 
 	defer func() {
 		err := dm.hostnameService.ReleaseHostnames(dm.deployment.LeaseID())
@@ -323,10 +329,27 @@ type serviceExposeWithServiceName struct {
 	name   string
 }
 
+func (dm *deploymentManager) leaseSlotEnd() time.Time {
+	if !leasefi.Enabled() {
+		return time.Time{}
+	}
+	end, _ := leasefi.ReadEnd(dm.deployment.LeaseID())
+	return end
+}
+
 func (dm *deploymentManager) doDeploy(pctx context.Context) ([]string, []string, error) {
+	end := dm.leaseSlotEnd()
+	if !end.IsZero() {
+		if !time.Now().Before(end) {
+			return nil, nil, fmt.Errorf("LeaseFi slot ended: %s", dm.deployment.LeaseID())
+		}
+		var cancel context.CancelFunc
+		pctx, cancel = context.WithDeadline(pctx, end)
+		defer cancel()
+	}
 	cleanupHelper := newDeployCleanupHelper(dm.deployment.LeaseID(), dm.client, dm.log)
 	var err error
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(pctx)
 
 	// Weird hack to tie this context to the lifecycle of the parent service, so this doesn't
 	// block forever or anything like that
@@ -380,7 +403,7 @@ func (dm *deploymentManager) doDeploy(pctx context.Context) ([]string, []string,
 	}
 
 	// Don't use a context tied to the lifecycle, as we don't want to cancel Kubernetes operations
-	deployCtx := fromctx.ApplyToContext(context.Background(), dm.config.ClusterSettings)
+	deployCtx := fromctx.ApplyToContext(pctx, dm.config.ClusterSettings)
 
 	err = dm.client.Deploy(deployCtx, dm.deployment)
 	label := "success"
@@ -488,6 +511,7 @@ func (dm *deploymentManager) getCleanupRetryOpts(ctx context.Context) []retry.Op
 		return !isCanceled && !isDeadlineExceeded
 	}
 	return []retry.Option{
+		retry.Context(ctx),
 		retry.Attempts(50),
 		retry.Delay(100 * time.Millisecond),
 		retry.MaxDelay(3000 * time.Millisecond),

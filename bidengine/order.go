@@ -2,6 +2,7 @@ package bidengine
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	atypes "pkg.akt.dev/go/node/audit/v1"
 	aclient "pkg.akt.dev/go/node/client/v1beta3"
+	dapi "pkg.akt.dev/go/node/deployment/v1"
 	dtypes "pkg.akt.dev/go/node/deployment/v1beta4"
 	mtypes "pkg.akt.dev/go/node/market/v1"
 	mvbeta "pkg.akt.dev/go/node/market/v1beta5"
@@ -27,6 +29,7 @@ import (
 	"github.com/akash-network/provider/cluster"
 	ctypes "github.com/akash-network/provider/cluster/types/v1beta3"
 	"github.com/akash-network/provider/event"
+	"github.com/akash-network/provider/leasefi"
 	"github.com/akash-network/provider/session"
 )
 
@@ -171,6 +174,22 @@ func (o *order) isStaleBid(bid mvbeta.Bid) bool {
 	return atLeastThisOld > o.cfg.BidTimeout
 }
 
+func (o *order) leaseFiManifestHash(ctx context.Context, group *dtypes.Group) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	deployment, err := o.session.Client().Query().Deployment().Deployment(ctx, &dtypes.QueryDeploymentRequest{
+		ID: dapi.DeploymentID{Owner: group.ID.Owner, DSeq: group.ID.DSeq},
+	})
+	if err != nil {
+		return nil, err
+	}
+	details := deployment.GetDeployment()
+	if details.Reclamation != nil {
+		return nil, fmt.Errorf("LeaseFi slots require deployments without a reclamation window")
+	}
+	return details.Hash, nil
+}
+
 func (o *order) run(checkForExistingBid bool) {
 	defer o.lc.ShutdownCompleted()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -191,7 +210,11 @@ func (o *order) run(checkForExistingBid bool) {
 		// Channel for receiving result of bid eligibility check.
 		shouldBidCh <-chan runner.Result
 		// Channel that triggers when bid timeout is reached.
-		bidTimeout <-chan time.Time
+		bidTimeout             <-chan time.Time
+		slotCh                 <-chan runner.Result
+		slotStart, slotEnd     *time.Timer
+		slotStartCh, slotEndCh <-chan time.Time
+		window                 leasefi.Window
 
 		group       *dtypes.Group
 		reservation ctypes.Reservation
@@ -219,6 +242,14 @@ func (o *order) run(checkForExistingBid bool) {
 		// Hide the group details result for later
 		storedGroupCh = groupch
 		groupch = nil
+	}
+
+	leasefiEnabled := leasefi.Enabled()
+	reserve := func() <-chan runner.Result {
+		o.log.Info("requesting reservation")
+		return runner.Do(metricsutils.ObserveRunner(func() runner.Result {
+			return runner.NewResult(o.cluster.Reserve(o.orderID, group))
+		}, reservationDuration))
 	}
 
 	bidPlaced := false
@@ -291,6 +322,7 @@ loop:
 					LeaseID: ev.ID,
 					Group:   group,
 					Price:   ev.Price,
+					SlotEnd: window.End,
 				}); err != nil {
 					o.log.Error("failed to publish to event queue", err)
 				}
@@ -362,11 +394,56 @@ loop:
 			}
 
 			shouldBidCounter.WithLabelValues("accept").Inc()
-			o.log.Info("requesting reservation")
-			// Begin reserving resources from cluster.
-			clusterch = runner.Do(metricsutils.ObserveRunner(func() runner.Result {
-				return runner.NewResult(o.cluster.Reserve(o.orderID, group))
-			}, reservationDuration))
+			if !leasefiEnabled {
+				clusterch = reserve()
+				break
+			}
+			if _, ok := o.cfg.PricingStrategy.(shellScriptPricing); !ok {
+				o.log.Error("LeaseFi requires the shellScript bid pricing strategy")
+				break loop
+			}
+			slotCh = runner.Do(func() runner.Result {
+				hash, err := o.leaseFiManifestHash(ctx, group)
+				if err != nil {
+					return runner.NewResult(nil, err)
+				}
+				return runner.NewResult(leasefi.Lookup(ctx, "window", group.ID.Owner, group.ID.DSeq, group.ID.GSeq, o.session.Provider().GetOwner(), hash))
+			})
+		case result := <-slotCh:
+			slotCh = nil
+			if result.Error() != nil {
+				o.log.Info("LeaseFi declined order", "err", result.Error())
+				break loop
+			}
+			window = result.Value().(leasefi.Window)
+
+			if !time.Now().Before(window.End) {
+				break loop
+			}
+			slotEnd = time.NewTimer(time.Until(window.End))
+			slotEndCh = slotEnd.C
+			if time.Now().Before(window.Start) {
+				if bidPlaced {
+					break loop
+				}
+				o.log.Info("waiting for LeaseFi slot start", "start", window.Start)
+				slotStart = time.NewTimer(time.Until(window.Start))
+				slotStartCh = slotStart.C
+				break
+			}
+			clusterch = reserve()
+		case <-slotStartCh:
+			slotStartCh = nil
+			if !time.Now().Before(window.End) {
+				break loop
+			}
+			clusterch = reserve()
+		case <-slotEndCh:
+			o.log.Info("LeaseFi slot ended")
+			if bidch != nil {
+				bidPlaced = true
+			}
+			break loop
 
 		case result := <-clusterch:
 			clusterch = nil
@@ -400,9 +477,19 @@ loop:
 				// Calculate price & bid
 				priceReq := Request{
 					Owner:              group.ID.Owner,
+					DSeq:               group.ID.DSeq,
+					GSeq:               group.ID.GSeq,
+					Provider:           o.session.Provider().GetOwner(),
 					GSpec:              &group.GroupSpec,
 					PricePrecision:     DefaultPricePrecision,
 					AllocatedResources: reservation.GetAllocatedResources(),
+				}
+				if leasefiEnabled {
+					hash, err := o.leaseFiManifestHash(ctx, group)
+					if err != nil {
+						return runner.NewResult(sdk.DecCoin{}, err)
+					}
+					priceReq.ManifestHash = hex.EncodeToString(hash)
 				}
 				return runner.NewResult(o.cfg.PricingStrategy.CalculatePrice(ctx, priceReq))
 			}, pricingDuration))
@@ -413,6 +500,9 @@ loop:
 				break loop
 			}
 
+			if leasefiEnabled && !time.Now().Before(window.End) {
+				break loop
+			}
 			price := result.Value().(sdk.DecCoin)
 			maxPrice := group.GroupSpec.Price()
 
@@ -435,7 +525,9 @@ loop:
 				Amount:  o.cfg.Deposit,
 				Sources: deposit.Sources{deposit.SourceBalance},
 			}, offer)
-			msg.ReclamationWindow = o.cfg.ReclamationWindow
+			if !leasefiEnabled {
+				msg.ReclamationWindow = o.cfg.ReclamationWindow
+			}
 			bidch = runner.Do(func() runner.Result {
 				return runner.NewResult(o.session.Client().Tx().BroadcastMsgs(ctx, []sdk.Msg{msg}, aclient.WithResultCodeAsError()))
 			})
@@ -463,6 +555,12 @@ loop:
 		}
 	}
 
+	if slotStart != nil {
+		slotStart.Stop()
+	}
+	if slotEnd != nil {
+		slotEnd.Stop()
+	}
 	o.log.Info("shutting down")
 	o.lc.ShutdownInitiated(nil)
 	o.sub.Close()
@@ -484,6 +582,12 @@ loop:
 			} else {
 				reservationCounter.WithLabelValues("close", metricsutils.SuccessLabel).Inc()
 			}
+		}
+
+		if bidch != nil && leasefiEnabled {
+			result := <-bidch
+			bidch = nil
+			bidPlaced = bidPlaced || result.Error() == nil
 		}
 
 		if bidPlaced {
@@ -518,6 +622,9 @@ loop:
 	}
 	if pricech != nil {
 		<-pricech
+	}
+	if slotCh != nil {
+		<-slotCh
 	}
 }
 

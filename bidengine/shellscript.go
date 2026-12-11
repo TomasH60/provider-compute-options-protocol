@@ -156,7 +156,13 @@ func (ssp shellScriptPricing) CalculatePrice(ctx context.Context, r Request) (sd
 	subprocEnv := os.Environ()
 	subprocEnv = append(subprocEnv, fmt.Sprintf("AKASH_OWNER=%s", r.Owner))
 	subprocEnv = append(subprocEnv, fmt.Sprintf("AKASH_DENOM=%s", denom))
-	cmd.Env = subprocEnv
+	cmd.Env = append(subprocEnv,
+		fmt.Sprintf("AKASH_DSEQ=%d", r.DSeq),
+		fmt.Sprintf("AKASH_GSEQ=%d", r.GSeq),
+		"AKASH_PROVIDER="+r.Provider,
+		"AKASH_MANIFEST_HASH="+r.ManifestHash,
+		"LEASEFI_SLOT_MODE=bid",
+	)
 
 	err := cmd.Run()
 

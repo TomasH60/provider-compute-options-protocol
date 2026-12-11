@@ -2,6 +2,7 @@ package event
 
 import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"time"
 
 	mani "pkg.akt.dev/go/manifest/v2beta3"
 	dtypes "pkg.akt.dev/go/node/deployment/v1beta4"
@@ -13,6 +14,7 @@ type LeaseWon struct {
 	LeaseID mtypes.LeaseID
 	Group   *dtypes.Group
 	Price   sdk.DecCoin
+	SlotEnd time.Time
 }
 
 // ManifestReceived stores leaseID, manifest received, deployment and group details

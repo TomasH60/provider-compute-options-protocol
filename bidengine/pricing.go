@@ -21,6 +21,10 @@ import (
 
 type Request struct {
 	Owner              string `json:"owner"`
+	DSeq               uint64
+	GSeq               uint32
+	Provider           string
+	ManifestHash       string
 	GSpec              *dtypes.GroupSpec
 	AllocatedResources dtypes.ResourceUnits
 	PricePrecision     int

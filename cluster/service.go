@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/boz/go-lifecycle"
 	"github.com/prometheus/client_golang/prometheus"
@@ -19,6 +20,7 @@ import (
 
 	ctypes "github.com/akash-network/provider/cluster/types/v1beta3"
 	"github.com/akash-network/provider/event"
+	"github.com/akash-network/provider/leasefi"
 	"github.com/akash-network/provider/operator/waiter"
 	crd "github.com/akash-network/provider/pkg/apis/akash.network/v2beta2"
 	"github.com/akash-network/provider/session"
@@ -318,7 +320,18 @@ func (s *service) run(ctx context.Context, deployments []ctypes.IDeployment) {
 
 	inventorych := bus.Sub(ptypes.PubSubTopicInventoryStatus)
 
+	var slots *leaseSlotWatcher
+	var recovered, expired, finished <-chan mtypes.LeaseID
+	if leasefi.Enabled() {
+		slots = newLeaseSlotWatcher(ctx, s)
+		defer slots.cancel()
+		recovered, expired, finished = slots.recovered, slots.expired, slots.finished
+	}
+
 	for _, deployment := range deployments {
+		if slots != nil {
+			slots.track(deployment.LeaseID(), time.Time{})
+		}
 		s.managers[deployment.LeaseID()] = newDeploymentManager(s, deployment, false)
 		s.updateDeploymentManagerGauge()
 	}
@@ -342,9 +355,30 @@ loop:
 			s.log.Debug("received shutdown request", "err", err)
 			s.lc.ShutdownInitiated(err)
 			break loop
+		case id := <-recovered:
+			slots.track(id, time.Time{})
+		case id := <-expired:
+			s.teardownLease(id)
+		case id := <-finished:
+			slots.untrack(id)
 		case ev := <-s.sub.Events():
 			switch ev := ev.(type) {
+			case event.LeaseWon:
+				if slots != nil {
+					slots.track(ev.LeaseID, ev.SlotEnd)
+				}
 			case event.ManifestReceived:
+				if slots != nil {
+					end, err := leasefi.ReadEnd(ev.LeaseID)
+					if err != nil {
+						s.log.Error("missing LeaseFi deadline for manifest", "lease", ev.LeaseID, "err", err)
+						break
+					}
+					slots.track(ev.LeaseID, end)
+					if !time.Now().Before(end) {
+						break
+					}
+				}
 				s.log.Info("manifest received", "lease", ev.LeaseID)
 
 				mgroup := ev.ManifestGroup()
@@ -377,6 +411,9 @@ loop:
 
 				trySignal()
 			case *mtypes.EventLeaseClosed:
+				if slots != nil {
+					slots.stop(ev.ID)
+				}
 				_ = s.bus.Publish(event.LeaseRemoveFundsMonitor{LeaseID: ev.ID})
 				s.teardownLease(ev.ID)
 			case *mtypes.EventLeaseReclaimStarted:
@@ -432,6 +469,10 @@ loop:
 			s.doCheckDeploymentExists(req)
 		}
 		s.updateDeploymentManagerGauge()
+	}
+
+	if slots != nil {
+		slots.cancel()
 	}
 
 	s.log.Debug("draining deployment managers...", "qty", len(s.managers))
